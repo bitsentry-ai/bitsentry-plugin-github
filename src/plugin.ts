@@ -1,602 +1,265 @@
-import type { DesktopCodePlugin } from "@bitsentry/plugin-sdk";
-import { Effect } from "effect";
+import {
+  pluginSuccess,
+  type DesktopCodePlugin,
+  type DesktopPluginBuildDataSourceAuthContext,
+  type DesktopPluginBuildDataSourceProbeAuthContext,
+  type DesktopPluginCodeActionContext,
+  type DesktopPluginCodeActionHandlerResult,
+  type DesktopPluginOperationContext,
+  type DesktopPluginPersistedDataSourceSetup,
+  type DesktopPluginResolveDataSourceSetupContext,
+} from "@bitsentry/plugin-sdk";
+import { readOptionalString, readRecord } from "@bitsentry/plugin-sdk/parsers";
 
-const GITHUB_API_BASE = "https://api.github.com";
-const DEFAULT_LIMIT = 20;
-const MAX_LIMIT = 100;
-const GITHUB_REQUEST_TIMEOUT_MS = 30_000;
-const GITHUB_ALLOWED_BASE_URLS_ENV = "GITHUB_ALLOWED_BASE_URLS";
-const GITHUB_BUILTIN_ALLOWED_HOSTS = new Set(["api.github.com"]);
+import {
+  fetchPaginatedGitHubArray,
+  requestGitHubJson,
+  resolveGitHubBaseFromAuth,
+} from "./github-http.js";
+import {
+  assertPlainRecordResponse,
+  assertRecordArray,
+  assertSearchIssuesResponse,
+  buildCreateIssueBody,
+  buildIssueParams,
+  buildSearchQuery,
+  isGitHubPullRequestIssue,
+  normalizeGitHubIssue,
+  normalizeOrganization,
+  normalizeRepository,
+  type NormalizedGitHubIssue,
+} from "./github-normalize.js";
+import {
+  DEFAULT_LIMIT,
+  encodePathSegment,
+  GITHUB_API_BASE,
+  parseCursorMap,
+  parseNextLinkPage,
+  readDelimitedStringArray,
+  readPositiveLimit,
+  readScalarString,
+  resolveOwner,
+  resolveRepos,
+  resolveRequiredRepo,
+  serializeCursorMap,
+  type RepoCursorState,
+} from "./github-validation.js";
 
-type PluginOperationContext = {
-  signal?: AbortSignal;
-  deadlineAt?: number;
+const MAX_ISSUE_PAGES_PER_CALL = 20;
+const GITHUB_SEARCH_MAX_RESULTS = 1000;
+
+type RepoIssuesPageResult = {
+  issues: NormalizedGitHubIssue[];
+  nextState: RepoCursorState;
 };
 
-function linkAbortSignals(signals: readonly (AbortSignal | undefined)[]) {
-  const controller = new AbortController();
-  const abort = () => {
-    controller.abort();
-  };
-  const activeSignals = signals.filter(
-    (signal): signal is AbortSignal => signal !== undefined && !signal.aborted,
-  );
+async function listIssuesForRepo(
+  auth: Record<string, unknown>,
+  owner: string,
+  repo: string,
+  input: Record<string, unknown>,
+  limit: number,
+  initialCursor: RepoCursorState,
+  operation?: DesktopPluginOperationContext,
+): Promise<RepoIssuesPageResult> {
+  if (initialCursor.done) {
+    return { issues: [], nextState: initialCursor };
+  }
 
-  if (signals.some((signal) => signal?.aborted)) {
-    abort();
-  } else {
-    for (const signal of activeSignals) {
-      signal.addEventListener("abort", abort, { once: true });
+  const apiBase = resolveGitHubBaseFromAuth(auth);
+  const pathname = `/repos/${encodePathSegment(owner)}/${encodePathSegment(repo)}/issues`;
+  let currentPage = initialCursor.page;
+  let currentOffset = initialCursor.offset;
+  const collected: NormalizedGitHubIssue[] = [];
+  let pagesFetched = 0;
+
+  while (collected.length < limit && pagesFetched < MAX_ISSUE_PAGES_PER_CALL) {
+    const response = await requestGitHubJson(
+      auth,
+      pathname,
+      buildIssueParams(input, limit, currentPage),
+      {},
+      operation,
+    );
+    pagesFetched += 1;
+
+    const rawRecords = assertRecordArray(response.data, "issues list");
+    const filteredIssues = rawRecords.filter(
+      (issue) => !isGitHubPullRequestIssue(issue),
+    );
+    const nextApiPage = parseNextLinkPage(
+      response.headers.get("link"),
+      apiBase,
+      currentPage,
+    );
+
+    const remainingOnPage = filteredIssues.slice(currentOffset);
+    const needed = limit - collected.length;
+    const taken = remainingOnPage.slice(0, needed);
+    for (const issue of taken) {
+      collected.push(normalizeGitHubIssue(owner, repo, issue));
     }
+
+    const nextOffset = currentOffset + taken.length;
+    if (nextOffset < filteredIssues.length) {
+      return {
+        issues: collected,
+        nextState: { page: currentPage, offset: nextOffset, done: false },
+      };
+    }
+
+    if (nextApiPage === undefined) {
+      return {
+        issues: collected,
+        nextState: { page: currentPage, offset: 0, done: true },
+      };
+    }
+
+    currentPage = nextApiPage;
+    currentOffset = 0;
   }
 
   return {
-    signal: controller.signal,
-    dispose() {
-      for (const signal of activeSignals) {
-        signal.removeEventListener("abort", abort);
-      }
-    },
+    issues: collected,
+    nextState: { page: currentPage, offset: currentOffset, done: false },
   };
 }
 
-function operationTimeoutMs(operation?: PluginOperationContext): number {
-  if (typeof operation?.deadlineAt !== "number") {
-    return GITHUB_REQUEST_TIMEOUT_MS;
-  }
+async function listGitHubIssues(
+  context: DesktopPluginCodeActionContext,
+): Promise<DesktopPluginCodeActionHandlerResult> {
+  const auth = readRecord(context.auth);
+  const input = readRecord(context.input);
+  const owner = resolveOwner(input, auth);
+  const repos = resolveRepos(input, auth);
+  const limit = readPositiveLimit(input.limit);
+  const cursorStates = parseCursorMap(input.cursor, repos);
+  const nextStates = new Map<string, RepoCursorState>();
+  const issues: NormalizedGitHubIssue[] = [];
 
-  return Math.max(
-    0,
-    Math.min(GITHUB_REQUEST_TIMEOUT_MS, operation.deadlineAt - Date.now()),
-  );
-}
-
-function readOperationContext(context): PluginOperationContext | undefined {
-  return (context as { operation?: PluginOperationContext }).operation;
-}
-
-async function runGitHubRequest<T>(
-  operation: string,
-  parentOperation: PluginOperationContext | undefined,
-  execute: (signal: AbortSignal) => Promise<T>,
-): Promise<T> {
-  const timeoutMs = operationTimeoutMs(parentOperation);
-
-  return Effect.runPromise(
-    Effect.tryPromise({
-      try: async (effectSignal) => {
-        const linkedSignal = linkAbortSignals([
-          parentOperation?.signal,
-          effectSignal,
-        ]);
-        try {
-          return await execute(linkedSignal.signal);
-        } finally {
-          linkedSignal.dispose();
-        }
-      },
-      catch: (cause) =>
-        cause instanceof Error ? cause : new Error(`${operation} failed`),
-    }).pipe(
-      Effect.timeoutFail({
-        duration: timeoutMs,
-        onTimeout: () =>
-          new Error(`${operation} timed out after ${String(timeoutMs)}ms`),
-      }),
-    ),
-  );
-}
-
-function readRecord(value): Record<string, unknown> {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) {
-    return {};
-  }
-
-  return value;
-}
-
-function readString(value, fallback = "") {
-  if (
-    typeof value === "string" ||
-    typeof value === "number" ||
-    typeof value === "boolean"
-  ) {
-    return String(value).trim();
-  }
-
-  return fallback;
-}
-
-function readStringArray(value) {
-  if (Array.isArray(value)) {
-    return value
-      .filter((item) => typeof item === "string")
-      .map((item) => item.trim())
-      .filter((item) => item.length > 0);
-  }
-
-  if (typeof value === "string") {
-    return value
-      .split(/\r?\n|,/)
-      .map((item) => item.trim())
-      .filter((item) => item.length > 0);
-  }
-
-  return [];
-}
-
-function boundedLimit(value, fallback = DEFAULT_LIMIT) {
-  if (typeof value === "number" && Number.isFinite(value)) {
-    return Math.max(1, Math.min(MAX_LIMIT, Math.trunc(value)));
-  }
-
-  const numeric = Number(readString(value));
-  if (Number.isFinite(numeric)) {
-    return Math.max(1, Math.min(MAX_LIMIT, Math.trunc(numeric)));
-  }
-
-  return fallback;
-}
-
-function sentinelRequestLimit(limit) {
-  return Math.min(MAX_LIMIT, limit + 1);
-}
-
-function pageHasMore(records, limit, requestLimit) {
-  if (records.length > limit) {
-    return true;
-  }
-
-  return requestLimit === MAX_LIMIT && records.length === MAX_LIMIT;
-}
-
-function readCursorPage(value) {
-  const numeric = Number(readString(value, "1"));
-  if (!Number.isFinite(numeric) || numeric < 1) {
-    return 1;
-  }
-
-  return Math.trunc(numeric);
-}
-
-function readGitHubAllowedBaseUrlsEnv() {
-  if (typeof process === "undefined" || process.env === undefined) {
-    return "";
-  }
-
-  return readString(process.env[GITHUB_ALLOWED_BASE_URLS_ENV]);
-}
-
-function normalizeAllowedGitHubHost(value) {
-  const normalized = readString(value).toLowerCase();
-  if (normalized.length === 0) {
-    return "";
-  }
-
-  if (!normalized.includes("://")) {
-    return normalized;
-  }
-
-  try {
-    return new URL(normalized).host.toLowerCase();
-  } catch {
-    return normalized;
-  }
-}
-
-function readExtraAllowedGitHubHosts() {
-  return new Set(
-    readGitHubAllowedBaseUrlsEnv()
-      .split(",")
-      .map(normalizeAllowedGitHubHost)
-      .filter((host) => host.length > 0),
-  );
-}
-
-function resolveGitHubApiBase(value) {
-  const normalized = readString(value, GITHUB_API_BASE);
-  const parsed = new URL(normalized);
-  if (parsed.protocol !== "https:") {
-    throw new Error("GitHub API base URL must use https://");
-  }
-
-  const host = parsed.host.toLowerCase();
-  const extraAllowedHosts = readExtraAllowedGitHubHosts();
-  if (!GITHUB_BUILTIN_ALLOWED_HOSTS.has(host) && !extraAllowedHosts.has(host)) {
-    throw new Error(
-      `GitHub API base URL "${host}" is not in the allowlist. Set ${GITHUB_ALLOWED_BASE_URLS_ENV} to whitelist enterprise instances.`,
+  for (const repo of repos) {
+    const initialState = cursorStates.get(repo) ?? {
+      page: 1,
+      offset: 0,
+      done: false,
+    };
+    const pageResult = await listIssuesForRepo(
+      auth,
+      owner,
+      repo,
+      input,
+      limit,
+      initialState,
+      context.operation,
     );
+    issues.push(...pageResult.issues);
+    nextStates.set(repo, pageResult.nextState);
   }
 
-  return parsed.origin + parsed.pathname.replace(/\/$/, "");
+  const nextCursor = serializeCursorMap(repos, nextStates);
+  const hasMore = nextCursor !== undefined;
+
+  return pluginSuccess(`Fetched ${String(issues.length)} GitHub issues.`, {
+    issues,
+    hasMore,
+    nextCursor,
+  });
 }
 
-function encodePathSegment(value) {
-  const normalized = readString(value);
-  if (normalized.length === 0) {
-    throw new Error("GitHub path segment cannot be empty");
+function resolveSearchNextPage(
+  linkHeader: string | null,
+  apiBase: string,
+  currentPage: number,
+  limit: number,
+  itemCount: number,
+  totalCount: number | undefined,
+): number | undefined {
+  if (linkHeader !== null && linkHeader.trim().length > 0) {
+    return parseNextLinkPage(linkHeader, apiBase, currentPage);
   }
 
-  return encodeURIComponent(normalized);
+  if (totalCount !== undefined && itemCount > 0) {
+    const cappedTotal = Math.min(totalCount, GITHUB_SEARCH_MAX_RESULTS);
+    if (currentPage * limit < cappedTotal) {
+      return currentPage + 1;
+    }
+  }
+
+  return undefined;
 }
 
-function buildGitHubUrl(apiBase, pathname, params = {}) {
-  const url = new URL(`${resolveGitHubApiBase(apiBase)}${pathname}`);
-  for (const [key, value] of Object.entries(params)) {
-    if (
-      value === undefined ||
-      value === null ||
-      readString(value).length === 0
-    ) {
+async function queryGitHubIssues(
+  context: DesktopPluginCodeActionContext,
+): Promise<DesktopPluginCodeActionHandlerResult> {
+  const auth = readRecord(context.auth);
+  const input = readRecord(context.input);
+  const owner = resolveOwner(input, auth);
+  const repos = resolveRepos(input, auth);
+  const limit = readPositiveLimit(input.limit);
+  const apiBase = resolveGitHubBaseFromAuth(auth);
+  const cursorStates = parseCursorMap(input.cursor, repos);
+  const nextStates = new Map<string, RepoCursorState>();
+  const issues: NormalizedGitHubIssue[] = [];
+
+  for (const repo of repos) {
+    const state = cursorStates.get(repo) ?? { page: 1, offset: 0, done: false };
+    if (state.done) {
+      nextStates.set(repo, state);
       continue;
     }
 
-    url.searchParams.set(key, readString(value));
-  }
-
-  return url.toString();
-}
-
-function parseGitHubErrorBody(raw) {
-  if (raw.length === 0) {
-    return "Unknown GitHub API error";
-  }
-
-  try {
-    const body = JSON.parse(raw);
-    const message = readString(body.message);
-    if (message.length > 0) {
-      return message;
-    }
-  } catch {
-    // Fall back to the raw response body below.
-  }
-
-  return raw;
-}
-
-async function requestGitHubJson(auth, pathname, params, options, operation) {
-  const accessToken = readString(auth.accessToken);
-  const apiBase = auth.apiBase ?? auth.baseUrl;
-  const headers: Record<string, string> = {
-    Accept: "application/vnd.github+json",
-    "User-Agent": "bitsentry-superterminal-plugin",
-    "X-GitHub-Api-Version": "2022-11-28",
-  };
-  if (accessToken.length > 0) {
-    headers.Authorization = `Bearer ${accessToken}`;
-  }
-  const requestBody = readRecord(options).body;
-  if (requestBody !== undefined) {
-    headers["Content-Type"] = "application/json";
-  }
-
-  const requestInit = {
-    method: readString(readRecord(options).method, "GET"),
-    headers,
-    redirect: "error" as const,
-  };
-  if (requestBody !== undefined) {
-    Object.assign(requestInit, {
-      body: JSON.stringify(requestBody),
-    });
-  }
-
-  const { response, responseBody } = await runGitHubRequest(
-    "GitHub API request",
-    operation,
-    async (signal) => {
-      const response = await fetch(buildGitHubUrl(apiBase, pathname, params), {
-        ...requestInit,
-        signal,
-      });
-      return { response, responseBody: await response.text() };
-    },
-  );
-  if (!response.ok) {
-    throw new Error(
-      `GitHub API ${String(response.status)}: ${parseGitHubErrorBody(responseBody)}`,
-    );
-  }
-
-  if (responseBody.trim().length === 0) {
-    return {
-      status: response.status,
-      data: null,
-    };
-  }
-
-  return {
-    status: response.status,
-    data: JSON.parse(responseBody),
-  };
-}
-
-async function requestGitHub(auth, pathname, params, operation) {
-  const result = await requestGitHubJson(auth, pathname, params, {}, operation);
-  return result.data;
-}
-
-function isGitHubNotFoundError(error) {
-  return error instanceof Error && error.message.includes("GitHub API 404:");
-}
-
-function normalizeGitHubIssue(owner, repo, issue) {
-  const record = readRecord(issue);
-  const number = readString(record.number);
-  const htmlUrl = readString(record.html_url);
-  const commentCount = Number(record.comments);
-  const labels = Array.isArray(record.labels)
-    ? record.labels
-        .map((label) => readString(readRecord(label).name))
-        .filter((label) => label.length > 0)
-    : [];
-  const isPullRequest = readRecord(record.pull_request).url !== undefined;
-  const externalIssueId = `${owner}/${repo}#${number}`;
-
-  return {
-    id: externalIssueId,
-    externalIssueId,
-    externalShortId: `#${number}`,
-    title: readString(record.title, "Untitled GitHub issue"),
-    message: readString(record.body),
-    status: readString(record.state, "open"),
-    state: readString(record.state, "open"),
-    level: readString(record.state, "open") === "open" ? "error" : "info",
-    type: isPullRequest ? "pull_request" : "issue",
-    platform: "github",
-    projectIdentifier: `${owner}/${repo}`,
-    createdAt: readString(record.created_at),
-    updatedAt: readString(record.updated_at),
-    lastSeen: readString(record.updated_at, readString(record.created_at)),
-    eventCount: Number.isFinite(commentCount) ? commentCount + 1 : 1,
-    url: htmlUrl,
-    tags: labels.map((label) => ({ key: "label", value: label })),
-    metadata: {
-      owner,
-      repo,
-      number,
-      htmlUrl,
-      labels,
-      user: readString(readRecord(record.user).login),
-    },
-  };
-}
-
-function isGitHubPullRequestIssue(issue) {
-  return readRecord(readRecord(issue).pull_request).url !== undefined;
-}
-
-function normalizeRepository(value) {
-  const repo = readRecord(value);
-  const owner = readRecord(repo.owner);
-  const name = readString(repo.name);
-  const fullName = readString(repo.full_name, name);
-
-  return {
-    id: fullName,
-    slug: name,
-    name: fullName,
-    organizationId: readString(owner.login),
-  };
-}
-
-function resolveOwner(input, auth) {
-  const owner = readString(
-    input.owner,
-    readString(input.orgSlug, readString(auth.orgSlug)),
-  );
-  if (owner.length === 0) {
-    throw new Error("GitHub owner or organization is required");
-  }
-
-  return owner;
-}
-
-function resolveRepos(input, auth) {
-  const directRepo = readString(input.repo);
-  if (directRepo.length > 0) {
-    return [directRepo];
-  }
-
-  const projectIds = readStringArray(input.projectIds);
-  if (projectIds.length > 0) {
-    return projectIds;
-  }
-
-  const configured = readStringArray(auth.projectIds ?? auth.repos);
-  if (configured.length > 0) {
-    return configured;
-  }
-
-  throw new Error("GitHub repository is required");
-}
-
-function buildIssueParams(input, requestLimit, page) {
-  const labels = readStringArray(input.labels).join(",");
-  const params = {
-    state: readString(input.state, "open"),
-    sort: readString(input.sort, "updated"),
-    direction: readString(input.direction, "desc"),
-    labels,
-    since: readString(input.since),
-    per_page: String(requestLimit),
-    page: String(page),
-  };
-
-  if (
-    params.state !== "open" &&
-    params.state !== "closed" &&
-    params.state !== "all"
-  ) {
-    params.state = "open";
-  }
-
-  return params;
-}
-
-async function listIssuesForRepo(auth, owner, repo, input, operation) {
-  const limit = boundedLimit(input.limit);
-  const requestLimit = sentinelRequestLimit(limit);
-  let page = readCursorPage(input.cursor);
-  const records = [];
-  let hasMore = false;
-
-  while (records.length < limit) {
-    const issues = await requestGitHub(
-      auth,
-      `/repos/${encodePathSegment(owner)}/${encodePathSegment(repo)}/issues`,
-      buildIssueParams(input, requestLimit, page),
-      operation,
-    );
-    const rawRecords = Array.isArray(issues) ? issues : [];
-    records.push(
-      ...rawRecords
-        .filter((issue) => !isGitHubPullRequestIssue(issue))
-        .map((issue) => normalizeGitHubIssue(owner, repo, issue)),
-    );
-    hasMore = pageHasMore(rawRecords, limit, requestLimit);
-    if (!hasMore || records.length >= limit) {
-      break;
-    }
-    page += 1;
-  }
-
-  const hasOverflow = records.length > limit;
-  const canContinue = hasMore || hasOverflow;
-
-  return {
-    issues: records.slice(0, limit),
-    hasMore: canContinue,
-    nextCursor: canContinue ? String(page + 1) : undefined,
-  };
-}
-
-async function listGitHubIssues(context) {
-  const auth = readRecord(context.auth);
-  const input = readRecord(context.input);
-  const owner = resolveOwner(input, auth);
-  const repos = resolveRepos(input, auth);
-  const pages = [];
-
-  for (const repo of repos) {
-    pages.push(
-      await listIssuesForRepo(
-        auth,
-        owner,
-        repo,
-        input,
-        readOperationContext(context),
-      ),
-    );
-  }
-
-  const issues = pages.flatMap((page) => page.issues);
-  const hasMore = pages.some((page) => page.hasMore);
-  const nextCursor = pages.find(
-    (page) => page.nextCursor !== undefined,
-  )?.nextCursor;
-
-  return {
-    status: 200,
-    summary: `Fetched ${String(issues.length)} GitHub issues.`,
-    data: {
-      issues,
-      hasMore,
-      nextCursor,
-    },
-  };
-}
-
-function buildSearchQuery(input, owner, repo) {
-  const query = readString(input.query);
-  const normalizedQuery =
-    query.length === 0 || query === "*" ? "is:issue" : query;
-
-  return `repo:${owner}/${repo} ${normalizedQuery}`;
-}
-
-async function queryGitHubIssues(context) {
-  const auth = readRecord(context.auth);
-  const input = readRecord(context.input);
-  const owner = resolveOwner(input, auth);
-  const repos = resolveRepos(input, auth);
-  const limit = boundedLimit(input.limit);
-  const requestLimit = sentinelRequestLimit(limit);
-  const page = readCursorPage(input.cursor);
-  const issues = [];
-  let hasMore = false;
-
-  for (const repo of repos) {
-    const result = await requestGitHub(
+    const response = await requestGitHubJson(
       auth,
       "/search/issues",
       {
         q: buildSearchQuery(input, owner, repo),
         sort: "updated",
         order: "desc",
-        per_page: String(requestLimit),
-        page: String(page),
+        per_page: String(limit),
+        page: String(state.page),
       },
-      readOperationContext(context),
+      {},
+      context.operation,
     );
-    const resultItems = readRecord(result).items;
-    const items: unknown[] = Array.isArray(resultItems) ? resultItems : [];
-    for (const item of items.slice(0, limit)) {
+
+    const parsed = assertSearchIssuesResponse(response.data);
+    for (const item of parsed.items) {
       issues.push(normalizeGitHubIssue(owner, repo, item));
     }
-    hasMore = hasMore || pageHasMore(items, limit, requestLimit);
-  }
 
-  return {
-    status: 200,
-    summary: `Fetched ${String(issues.length)} GitHub issues.`,
-    data: {
-      issues,
-      hasMore,
-      nextCursor: hasMore ? String(page + 1) : undefined,
-    },
-  };
-}
+    const nextPage = resolveSearchNextPage(
+      response.headers.get("link"),
+      apiBase,
+      state.page,
+      limit,
+      parsed.items.length,
+      parsed.totalCount,
+    );
 
-function buildCreateIssueBody(input) {
-  const title = readString(input.title);
-  if (title.length === 0) {
-    throw new Error("GitHub issue title is required");
-  }
-
-  const body: Record<string, unknown> = {
-    title,
-  };
-  const description = readString(input.body);
-  if (description.length > 0) {
-    body.body = description;
-  }
-  const labels = readStringArray(input.labels);
-  if (labels.length > 0) {
-    body.labels = labels;
-  }
-  const assignees = readStringArray(input.assignees);
-  if (assignees.length > 0) {
-    body.assignees = assignees;
-  }
-  const milestone = readString(input.milestone);
-  if (milestone.length > 0) {
-    const numericMilestone = Number(milestone);
-    if (!Number.isFinite(numericMilestone)) {
-      throw new Error("GitHub issue milestone must be a number");
+    if (nextPage === undefined) {
+      nextStates.set(repo, { page: state.page, offset: 0, done: true });
+    } else {
+      nextStates.set(repo, { page: nextPage, offset: 0, done: false });
     }
-    body.milestone = Math.trunc(numericMilestone);
   }
 
-  return body;
+  const nextCursor = serializeCursorMap(repos, nextStates);
+  const hasMore = nextCursor !== undefined;
+
+  return pluginSuccess(`Fetched ${String(issues.length)} GitHub issues.`, {
+    issues,
+    hasMore,
+    nextCursor,
+  });
 }
 
-async function createGitHubIssue(context) {
+async function createGitHubIssue(
+  context: DesktopPluginCodeActionContext,
+): Promise<DesktopPluginCodeActionHandlerResult> {
   const auth = readRecord(context.auth);
   const input = readRecord(context.input);
   const owner = resolveOwner(input, auth);
-  const repo = resolveRepos(input, auth)[0];
+  const repo = resolveRequiredRepo(input);
   const pathname = `/repos/${encodePathSegment(owner)}/${encodePathSegment(repo)}/issues`;
   const result = await requestGitHubJson(
     auth,
@@ -606,110 +269,100 @@ async function createGitHubIssue(context) {
       method: "POST",
       body: buildCreateIssueBody(input),
     },
-    readOperationContext(context),
+    context.operation,
   );
 
-  return {
-    status: result.status,
-    summary: `POST ${pathname} completed successfully.`,
-    data: result.data,
-  };
+  const created = assertPlainRecordResponse(result.data, "created issue");
+  const issueNumber = readScalarString(created.number);
+  let summary = `Created GitHub issue in ${owner}/${repo}.`;
+  if (issueNumber.length > 0) {
+    summary = `Created GitHub issue ${owner}/${repo}#${issueNumber}.`;
+  }
+
+  return pluginSuccess(summary, created, result.status);
 }
 
-async function listGitHubOrganizations(context) {
+async function listGitHubOrganizations(
+  context: DesktopPluginCodeActionContext,
+): Promise<DesktopPluginCodeActionHandlerResult> {
   const auth = readRecord(context.auth);
-  const orgs = await requestGitHub(
+  const rawOrgs = await fetchPaginatedGitHubArray(
     auth,
     "/user/orgs",
-    { per_page: "100" },
-    readOperationContext(context),
+    {},
+    "organizations list",
+    context.operation,
   );
-  const data = Array.isArray(orgs)
-    ? orgs.map((org) => {
-        const record = readRecord(org);
-        const slug = readString(record.login, readString(record.id));
-        return {
-          slug,
-          name: readString(record.name, slug),
-        };
-      })
-    : [];
+  const data = rawOrgs.map(normalizeOrganization);
 
-  return {
-    status: 200,
-    summary: `Fetched ${String(data.length)} GitHub organizations.`,
+  return pluginSuccess(
+    `Fetched ${String(data.length)} GitHub organizations.`,
     data,
-  };
+  );
 }
 
-async function listGitHubProjects(context) {
+async function listGitHubProjects(
+  context: DesktopPluginCodeActionContext,
+): Promise<DesktopPluginCodeActionHandlerResult> {
   const auth = readRecord(context.auth);
   const input = readRecord(context.input);
   const owner = resolveOwner(input, auth);
-  let repos;
-  try {
-    repos = await requestGitHub(
-      auth,
-      `/orgs/${encodePathSegment(owner)}/repos`,
-      {
-        type: "all",
-        per_page: "100",
-      },
-      readOperationContext(context),
-    );
-  } catch (error) {
-    if (!isGitHubNotFoundError(error)) {
-      throw error;
-    }
+  const encodedOwner = encodePathSegment(owner);
 
-    repos = await requestGitHub(
-      auth,
-      `/users/${encodePathSegment(owner)}/repos`,
-      {
-        type: "all",
-        per_page: "100",
-      },
-      readOperationContext(context),
-    );
-  }
-  const data = Array.isArray(repos) ? repos.map(normalizeRepository) : [];
+  const rawRepos = await fetchPaginatedGitHubArray(
+    auth,
+    `/orgs/${encodedOwner}/repos`,
+    { type: "all" },
+    "organization repositories",
+    context.operation,
+    {
+      pathname: `/users/${encodedOwner}/repos`,
+      resourceLabel: "user repositories",
+    },
+  );
 
-  return {
-    status: 200,
-    summary: `Fetched ${String(data.length)} GitHub repositories.`,
+  const data = rawRepos.map(normalizeRepository);
+
+  return pluginSuccess(
+    `Fetched ${String(data.length)} GitHub repositories.`,
     data,
-  };
+  );
 }
 
-function resolveGitHubErrorSourceSetup(context) {
+function resolveGitHubErrorSourceSetup(
+  context: DesktopPluginResolveDataSourceSetupContext,
+): DesktopPluginPersistedDataSourceSetup {
   const setupValues = readRecord(context.setupValues);
-  const accessToken = readString(setupValues.accessToken);
-  const owner = readString(setupValues.owner);
-  const repos = readStringArray(setupValues.repos);
-  const apiBase = readString(setupValues.apiBase);
+  const accessToken = readOptionalString(setupValues.accessToken);
+  const owner = readOptionalString(setupValues.owner);
+  const repos = readDelimitedStringArray(setupValues.repos);
+  const apiBase = readOptionalString(setupValues.apiBase);
   const configuration: Record<string, unknown> = {};
 
-  if (owner.length > 0) {
+  if (owner !== undefined) {
     configuration.orgSlug = owner;
   }
   if (repos.length > 0) {
     configuration.projectIds = repos;
   }
-  if (apiBase.length > 0) {
+  if (apiBase !== undefined) {
     configuration.baseUrl = apiBase;
   }
 
   return {
-    accessTokenRef: accessToken.length > 0 ? accessToken : undefined,
+    accessTokenRef: accessToken,
     configuration,
   };
 }
 
-function buildGitHubErrorSourceAuthFromParts(accessTokenRef, configuration) {
+function buildGitHubErrorSourceAuthFromParts(
+  accessTokenRef: unknown,
+  configuration: unknown,
+): Record<string, unknown> {
   const config = readRecord(configuration);
-  const auth = { ...config };
-  const accessToken = readString(accessTokenRef);
-  if (accessToken.length > 0) {
+  const auth: Record<string, unknown> = { ...config };
+  const accessToken = readOptionalString(accessTokenRef);
+  if (accessToken !== undefined) {
     auth.accessToken = accessToken;
   }
   if (Array.isArray(config.projectIds)) {
@@ -719,19 +372,21 @@ function buildGitHubErrorSourceAuthFromParts(accessTokenRef, configuration) {
   return auth;
 }
 
-function buildGitHubErrorSourceAuth(context) {
-  const source = readRecord(context.source);
+function buildGitHubErrorSourceAuth(
+  context: DesktopPluginBuildDataSourceAuthContext,
+): Record<string, unknown> {
   return buildGitHubErrorSourceAuthFromParts(
-    source.accessTokenRef,
-    source.configuration,
+    context.source.accessTokenRef,
+    context.source.configuration,
   );
 }
 
-function buildGitHubErrorSourceProbeAuth(context) {
-  const persistedSetup = readRecord(context.persistedSetup);
+function buildGitHubErrorSourceProbeAuth(
+  context: DesktopPluginBuildDataSourceProbeAuthContext,
+): Record<string, unknown> {
   return buildGitHubErrorSourceAuthFromParts(
-    persistedSetup.accessTokenRef,
-    persistedSetup.configuration,
+    context.persistedSetup.accessTokenRef,
+    context.persistedSetup.configuration,
   );
 }
 
@@ -740,8 +395,7 @@ const plugin: DesktopCodePlugin = {
   id: "github",
   name: "GitHub",
   version: "0.1.0",
-  description: "Queries GitHub repositories and issues as a local code plugin.",
-  referenceRepositoryPath: ".repos/references/plugins/stackstorm-github",
+  description: "Queries GitHub repositories and issues, and creates issues.",
   metadata: {
     dataSource: {
       sourceType: "github",
@@ -924,8 +578,7 @@ const plugin: DesktopCodePlugin = {
     {
       id: "create_issue",
       title: "Create GitHub issue",
-      description:
-        "Create an issue in a GitHub repository as executable plugin-owned code.",
+      description: "Create an issue in a GitHub repository.",
       riskLevel: "write",
       fields: [
         {
