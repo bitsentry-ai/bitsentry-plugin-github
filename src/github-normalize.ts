@@ -15,6 +15,7 @@ import {
 
 const DEFAULT_SEARCH_QUERY = "is:issue is:open";
 const ALLOWED_ISSUE_STATES = new Set(["open", "closed", "all"]);
+const REPOSITORY_URL_PATTERN = /\/repos\/([^/]+)\/([^/]+)$/;
 
 export type NormalizedGitHubIssue = {
   id: string;
@@ -139,6 +140,34 @@ function readIssueLabels(rawLabels: unknown): string[] {
     }
   }
   return labels;
+}
+
+export function resolveIssueRepositoryIdentity(
+  fallbackOwner: string,
+  fallbackRepo: string,
+  record: Record<string, unknown>,
+): { owner: string; repo: string } {
+  const repositoryUrl = readOptionalString(record.repository_url);
+  if (repositoryUrl === undefined) {
+    return { owner: fallbackOwner, repo: fallbackRepo };
+  }
+
+  try {
+    const pathname = new URL(repositoryUrl).pathname.replace(/\/+$/, "");
+    const match = REPOSITORY_URL_PATTERN.exec(pathname);
+    const parsedOwner = match?.at(1);
+    const parsedRepo = match?.at(2);
+    if (parsedOwner !== undefined && parsedRepo !== undefined) {
+      return {
+        owner: decodeURIComponent(parsedOwner),
+        repo: decodeURIComponent(parsedRepo),
+      };
+    }
+  } catch {
+    return { owner: fallbackOwner, repo: fallbackRepo };
+  }
+
+  return { owner: fallbackOwner, repo: fallbackRepo };
 }
 
 export function normalizeGitHubIssue(
@@ -284,10 +313,10 @@ export function buildCreateIssueBody(
   const milestoneText = readScalarString(input.milestone);
   if (milestoneText.length > 0) {
     const numericMilestone = Number(milestoneText);
-    if (!Number.isFinite(numericMilestone) || numericMilestone < 1) {
-      throw new Error("GitHub issue milestone must be a positive number.");
+    if (!Number.isInteger(numericMilestone) || numericMilestone < 1) {
+      throw new Error("GitHub issue milestone must be a positive integer.");
     }
-    body.milestone = Math.trunc(numericMilestone);
+    body.milestone = numericMilestone;
   }
 
   return body;

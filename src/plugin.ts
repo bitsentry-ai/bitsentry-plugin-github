@@ -27,6 +27,7 @@ import {
   normalizeGitHubIssue,
   normalizeOrganization,
   normalizeRepository,
+  resolveIssueRepositoryIdentity,
   type NormalizedGitHubIssue,
 } from "./github-normalize.js";
 import {
@@ -47,11 +48,28 @@ import {
 
 const MAX_ISSUE_PAGES_PER_CALL = 20;
 const GITHUB_SEARCH_MAX_RESULTS = 1000;
+const CREATE_ISSUE_AMBIGUITY_NOTE =
+  "The issue may have been created on GitHub; check the repository before retrying.";
 
 type RepoIssuesPageResult = {
   issues: NormalizedGitHubIssue[];
   nextState: RepoCursorState;
 };
+
+function wrapMultiRepoError(
+  error: unknown,
+  owner: string,
+  repo: string,
+  repoCount: number,
+): Error {
+  const baseMessage = error instanceof Error ? error.message : String(error);
+  if (repoCount <= 1) {
+    return error instanceof Error ? error : new Error(baseMessage);
+  }
+  return new Error(`Failed for ${owner}/${repo}: ${baseMessage}`, {
+    cause: error,
+  });
+}
 
 async function listIssuesForRepo(
   auth: Record<string, unknown>,
@@ -59,6 +77,7 @@ async function listIssuesForRepo(
   repo: string,
   input: Record<string, unknown>,
   limit: number,
+  perPage: number,
   initialCursor: RepoCursorState,
   operation?: DesktopPluginOperationContext,
 ): Promise<RepoIssuesPageResult> {
@@ -77,7 +96,7 @@ async function listIssuesForRepo(
     const response = await requestGitHubJson(
       auth,
       pathname,
-      buildIssueParams(input, limit, currentPage),
+      buildIssueParams(input, perPage, currentPage),
       {},
       operation,
     );
@@ -86,11 +105,6 @@ async function listIssuesForRepo(
     const rawRecords = assertRecordArray(response.data, "issues list");
     const filteredIssues = rawRecords.filter(
       (issue) => !isGitHubPullRequestIssue(issue),
-    );
-    const nextApiPage = parseNextLinkPage(
-      response.headers.get("link"),
-      apiBase,
-      currentPage,
     );
 
     const remainingOnPage = filteredIssues.slice(currentOffset);
@@ -108,6 +122,11 @@ async function listIssuesForRepo(
       };
     }
 
+    const nextApiPage = parseNextLinkPage(
+      response.headers.get("link"),
+      apiBase,
+      currentPage,
+    );
     if (nextApiPage === undefined) {
       return {
         issues: collected,
@@ -133,30 +152,37 @@ async function listGitHubIssues(
   const owner = resolveOwner(input, auth);
   const repos = resolveRepos(input, auth);
   const limit = readPositiveLimit(input.limit);
-  const cursorStates = parseCursorMap(input.cursor, repos);
+  const parsedCursor = parseCursorMap(input.cursor, repos);
+  const fetchPerPage = parsedCursor.perPage ?? limit;
   const nextStates = new Map<string, RepoCursorState>();
   const issues: NormalizedGitHubIssue[] = [];
 
   for (const repo of repos) {
-    const initialState = cursorStates.get(repo) ?? {
+    const initialState = parsedCursor.states.get(repo) ?? {
       page: 1,
       offset: 0,
       done: false,
     };
-    const pageResult = await listIssuesForRepo(
-      auth,
-      owner,
-      repo,
-      input,
-      limit,
-      initialState,
-      context.operation,
-    );
+    let pageResult: RepoIssuesPageResult;
+    try {
+      pageResult = await listIssuesForRepo(
+        auth,
+        owner,
+        repo,
+        input,
+        limit,
+        fetchPerPage,
+        initialState,
+        context.operation,
+      );
+    } catch (error) {
+      throw wrapMultiRepoError(error, owner, repo, repos.length);
+    }
     issues.push(...pageResult.issues);
     nextStates.set(repo, pageResult.nextState);
   }
 
-  const nextCursor = serializeCursorMap(repos, nextStates);
+  const nextCursor = serializeCursorMap(repos, nextStates, fetchPerPage);
   const hasMore = nextCursor !== undefined;
 
   return pluginSuccess(`Fetched ${String(issues.length)} GitHub issues.`, {
@@ -197,34 +223,51 @@ async function queryGitHubIssues(
   const repos = resolveRepos(input, auth);
   const limit = readPositiveLimit(input.limit);
   const apiBase = resolveGitHubBaseFromAuth(auth);
-  const cursorStates = parseCursorMap(input.cursor, repos);
+  const parsedCursor = parseCursorMap(input.cursor, repos);
+
+  if (parsedCursor.perPage !== undefined && parsedCursor.perPage !== limit) {
+    throw new Error(
+      `GitHub search pagination cursor was created for limit ${String(parsedCursor.perPage)} and cannot be resumed with limit ${String(limit)}.`,
+    );
+  }
+
   const nextStates = new Map<string, RepoCursorState>();
   const issues: NormalizedGitHubIssue[] = [];
 
   for (const repo of repos) {
-    const state = cursorStates.get(repo) ?? { page: 1, offset: 0, done: false };
+    const state = parsedCursor.states.get(repo) ?? {
+      page: 1,
+      offset: 0,
+      done: false,
+    };
     if (state.done) {
       nextStates.set(repo, state);
       continue;
     }
 
-    const response = await requestGitHubJson(
-      auth,
-      "/search/issues",
-      {
-        q: buildSearchQuery(input, owner, repo),
-        sort: "updated",
-        order: "desc",
-        per_page: String(limit),
-        page: String(state.page),
-      },
-      {},
-      context.operation,
-    );
+    let response;
+    try {
+      response = await requestGitHubJson(
+        auth,
+        "/search/issues",
+        {
+          q: buildSearchQuery(input, owner, repo),
+          sort: "updated",
+          order: "desc",
+          per_page: String(limit),
+          page: String(state.page),
+        },
+        {},
+        context.operation,
+      );
+    } catch (error) {
+      throw wrapMultiRepoError(error, owner, repo, repos.length);
+    }
 
     const parsed = assertSearchIssuesResponse(response.data);
     for (const item of parsed.items) {
-      issues.push(normalizeGitHubIssue(owner, repo, item));
+      const identity = resolveIssueRepositoryIdentity(owner, repo, item);
+      issues.push(normalizeGitHubIssue(identity.owner, identity.repo, item));
     }
 
     const nextPage = resolveSearchNextPage(
@@ -243,7 +286,7 @@ async function queryGitHubIssues(
     }
   }
 
-  const nextCursor = serializeCursorMap(repos, nextStates);
+  const nextCursor = serializeCursorMap(repos, nextStates, limit);
   const hasMore = nextCursor !== undefined;
 
   return pluginSuccess(`Fetched ${String(issues.length)} GitHub issues.`, {
@@ -253,6 +296,16 @@ async function queryGitHubIssues(
   });
 }
 
+function shouldWarnPossibleIssueCreation(error: unknown): boolean {
+  if (!(error instanceof Error)) {
+    return true;
+  }
+  if (/^GitHub API 4\d\d\b/.test(error.message)) {
+    return false;
+  }
+  return true;
+}
+
 async function createGitHubIssue(
   context: DesktopPluginCodeActionContext,
 ): Promise<DesktopPluginCodeActionHandlerResult> {
@@ -260,19 +313,42 @@ async function createGitHubIssue(
   const input = readRecord(context.input);
   const owner = resolveOwner(input, auth);
   const repo = resolveRequiredRepo(input);
-  const pathname = `/repos/${encodePathSegment(owner)}/${encodePathSegment(repo)}/issues`;
-  const result = await requestGitHubJson(
-    auth,
-    pathname,
-    {},
-    {
-      method: "POST",
-      body: buildCreateIssueBody(input),
-    },
-    context.operation,
-  );
+  const body = buildCreateIssueBody(input);
+  resolveGitHubBaseFromAuth(auth);
 
-  const created = assertPlainRecordResponse(result.data, "created issue");
+  const pathname = `/repos/${encodePathSegment(owner)}/${encodePathSegment(repo)}/issues`;
+  let result;
+  try {
+    result = await requestGitHubJson(
+      auth,
+      pathname,
+      {},
+      {
+        method: "POST",
+        body,
+      },
+      context.operation,
+    );
+  } catch (error) {
+    if (shouldWarnPossibleIssueCreation(error)) {
+      const detail = error instanceof Error ? error.message : "Request failed.";
+      throw new Error(`${detail} ${CREATE_ISSUE_AMBIGUITY_NOTE}`, {
+        cause: error,
+      });
+    }
+    throw error;
+  }
+
+  let created: Record<string, unknown>;
+  try {
+    created = assertPlainRecordResponse(result.data, "created issue");
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : "Invalid response.";
+    throw new Error(`${detail} ${CREATE_ISSUE_AMBIGUITY_NOTE}`, {
+      cause: error,
+    });
+  }
+
   const issueNumber = readScalarString(created.number);
   let summary = `Created GitHub issue in ${owner}/${repo}.`;
   if (issueNumber.length > 0) {

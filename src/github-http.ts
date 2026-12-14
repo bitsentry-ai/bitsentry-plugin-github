@@ -10,6 +10,7 @@ import {
   readOptionalString,
 } from "@bitsentry/plugin-sdk/parsers";
 
+import { assertRecordArray } from "./github-normalize.js";
 import {
   buildGitHubUrl,
   parseNextLinkUrl,
@@ -19,6 +20,7 @@ import {
 const GITHUB_API_VERSION = "2022-11-28";
 const GITHUB_USER_AGENT = "bitsentry-superterminal-plugin";
 const MAX_ERROR_BODY_CHARS = 240;
+const MAX_GITHUB_RESPONSE_BYTES = 10 * 1024 * 1024;
 const MAX_COLLECTION_PAGES = 100;
 const UNIX_SECONDS_PATTERN = /^\d+$/;
 
@@ -39,6 +41,7 @@ function isGitHubNotFoundError(error: unknown): boolean {
 export type GitHubRequestOptions = {
   method?: string;
   body?: unknown;
+  maxBytes?: number;
   maxRetries?: number;
   baseBackoffMs?: number;
   maxBackoffMs?: number;
@@ -96,7 +99,10 @@ function extractGitHubErrorDetail(
   return formatted;
 }
 
-function formatResetSuffix(headers: Headers | undefined): string {
+function formatResetSuffix(
+  detail: string,
+  headers: Headers | undefined,
+): string {
   const resetRaw = headers?.get("x-ratelimit-reset")?.trim() ?? "";
   if (!UNIX_SECONDS_PATTERN.test(resetRaw)) {
     return "";
@@ -105,7 +111,12 @@ function formatResetSuffix(headers: Headers | undefined): string {
   if (!Number.isFinite(resetMs)) {
     return "";
   }
-  return ` Resets at ${new Date(resetMs).toISOString()}.`;
+  const resetDate = new Date(resetMs);
+  if (Number.isNaN(resetDate.getTime())) {
+    return "";
+  }
+  const separator = detail.endsWith(".") ? " " : ". ";
+  return `${separator}Resets at ${resetDate.toISOString()}.`;
 }
 
 function formatForbiddenError(
@@ -126,7 +137,7 @@ function formatForbiddenError(
   }
 
   if (remaining === "0" || lower.includes("rate limit exceeded")) {
-    return `GitHub API 403 (rate limit exceeded): ${detail}${formatResetSuffix(headers)}`;
+    return `GitHub API 403 (rate limit exceeded): ${detail}${formatResetSuffix(detail, headers)}`;
   }
 
   return `GitHub API 403 (permission denied): ${detail}`;
@@ -146,8 +157,10 @@ function formatGitHubHttpError(
 
   if (status === 429) {
     const retryAfter = headers?.get("retry-after")?.trim() ?? "";
-    const suffix = retryAfter.length > 0 ? ` (Retry-After: ${retryAfter})` : "";
-    return `GitHub API 429 (rate limit exceeded): ${detail}${suffix}`;
+    const retrySuffix =
+      retryAfter.length > 0 ? ` (Retry-After: ${retryAfter})` : "";
+    const resetSuffix = formatResetSuffix(detail, headers);
+    return `GitHub API 429 (rate limit exceeded): ${detail}${retrySuffix}${resetSuffix}`;
   }
 
   return `GitHub API ${String(status)}: ${detail}`;
@@ -169,6 +182,7 @@ async function requestGitHubUrl(
     jsonBody: options.body,
     operation,
     timeoutMs: DEFAULT_HTTP_TIMEOUT_MS,
+    maxBytes: options.maxBytes ?? MAX_GITHUB_RESPONSE_BYTES,
     maxRetries: options.maxRetries,
     baseBackoffMs: options.baseBackoffMs,
     maxBackoffMs: options.maxBackoffMs,
@@ -219,27 +233,6 @@ export function resolveGitHubBaseFromAuth(
   return resolveAuthApiBase(auth);
 }
 
-function collectValidatedPageRecords(
-  data: unknown,
-  resourceLabel: string,
-  target: Record<string, unknown>[],
-): void {
-  if (!Array.isArray(data)) {
-    throw new Error(
-      `GitHub API returned an unexpected response shape for ${resourceLabel} (expected an array).`,
-    );
-  }
-
-  for (const item of data) {
-    if (!isPlainRecord(item)) {
-      throw new Error(
-        `GitHub API returned an unexpected item shape in ${resourceLabel} (expected an object).`,
-      );
-    }
-    target.push(item);
-  }
-}
-
 export async function fetchPaginatedGitHubArray(
   auth: Record<string, unknown>,
   pathname: string,
@@ -273,8 +266,9 @@ export async function fetchPaginatedGitHubArray(
   }
 
   const visitedUrls = new Set<string>([firstUrl]);
-  const collected: Record<string, unknown>[] = [];
-  collectValidatedPageRecords(firstResponse.data, activeLabel, collected);
+  const collected: Record<string, unknown>[] = [
+    ...assertRecordArray(firstResponse.data, activeLabel),
+  ];
 
   let pagesFetched = 1;
   let nextUrl = parseNextLinkUrl(firstResponse.headers.get("link"), apiBase);
@@ -287,13 +281,13 @@ export async function fetchPaginatedGitHubArray(
     }
     if (pagesFetched >= MAX_COLLECTION_PAGES) {
       throw new Error(
-        `GitHub API pagination exceeded ${String(MAX_COLLECTION_PAGES)} pages for ${activeLabel}.`,
+        `GitHub API pagination exceeded ${String(MAX_COLLECTION_PAGES)} pages for ${activeLabel}. Narrow the owner or filter and try again.`,
       );
     }
 
     visitedUrls.add(nextUrl);
     const response = await requestGitHubUrl(auth, nextUrl, {}, operation);
-    collectValidatedPageRecords(response.data, activeLabel, collected);
+    collected.push(...assertRecordArray(response.data, activeLabel));
 
     pagesFetched += 1;
     nextUrl = parseNextLinkUrl(response.headers.get("link"), apiBase);

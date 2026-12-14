@@ -13,11 +13,10 @@ import {
 
 export const GITHUB_API_BASE = "https://api.github.com";
 export const DEFAULT_LIMIT = 20;
-const MAX_LIMIT = 100;
 
+const MAX_LIMIT = 100;
 const GITHUB_ALLOWED_BASE_URLS_ENV = "GITHUB_ALLOWED_BASE_URLS";
-const GITHUB_OWNER_PATTERN =
-  /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/;
+const GITHUB_OWNER_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,38})$/;
 const GITHUB_REPO_PATTERN = /^[A-Za-z0-9._-]{1,100}$/;
 const POSITIVE_INT_PATTERN = /^[1-9]\d*$/;
 const LINK_ENTRY_PATTERN = /<([^>]+)>\s*;\s*([^<]+)/g;
@@ -27,6 +26,11 @@ export type RepoCursorState = {
   page: number;
   offset: number;
   done: boolean;
+};
+
+export type ParsedCursorMap = {
+  perPage: number | undefined;
+  states: Map<string, RepoCursorState>;
 };
 
 export function readScalarString(value: unknown, fallback = ""): string {
@@ -85,7 +89,7 @@ export function validateGitHubOwner(owner: string): string {
   const normalized = owner.trim();
   if (!GITHUB_OWNER_PATTERN.test(normalized)) {
     throw new Error(
-      `Invalid GitHub owner "${normalized}". Owner must be 1 to 39 letters, digits, or single hyphens and cannot start or end with a hyphen.`,
+      `Invalid GitHub owner "${normalized}". Owner must start with a letter or digit and use 1 to 39 letters, digits, hyphens, or underscores.`,
     );
   }
 
@@ -128,8 +132,9 @@ function deduplicateValidatedRepos(repos: readonly string[]): string[] {
 
   for (const repo of repos) {
     const clean = validateGitHubRepo(repo);
-    if (!seen.has(clean)) {
-      seen.add(clean);
+    const dedupeKey = clean.toLowerCase();
+    if (!seen.has(dedupeKey)) {
+      seen.add(dedupeKey);
       validated.push(clean);
     }
   }
@@ -223,22 +228,24 @@ export function resolveGitHubApiBase(value: unknown): string {
 
   const validated = validateBaseUrl(normalized, { preservePath: true });
   const allowedOrigins = readAllowedGitHubBaseUrls();
+  let pathname = "";
+  if (validated.pathname !== "/") {
+    pathname = validated.pathname.replace(/\/+$/, "");
+  }
+
   try {
     validateBaseUrl(validated.toString(), {
       preservePath: true,
       allowedOrigins,
     });
   } catch (cause) {
+    const displayTarget = `${validated.host.toLowerCase()}${pathname}`;
     throw new Error(
-      `GitHub API base URL "${validated.host.toLowerCase()}" is not in the allowlist. Set ${GITHUB_ALLOWED_BASE_URLS_ENV} to allow enterprise instances.`,
+      `GitHub API base URL "${displayTarget}" is not in the allowlist. Set ${GITHUB_ALLOWED_BASE_URLS_ENV} to allow enterprise instances.`,
       { cause },
     );
   }
 
-  let pathname = "";
-  if (validated.pathname !== "/") {
-    pathname = validated.pathname.replace(/\/+$/, "");
-  }
   return `${validated.origin}${pathname}`;
 }
 
@@ -277,6 +284,12 @@ function hasNextRelation(paramSegment: string): boolean {
 }
 
 function assertSameBaseOrigin(candidate: URL, apiBase: string): void {
+  if (candidate.username !== "" || candidate.password !== "") {
+    throw new Error(
+      "GitHub API pagination Link header must not contain embedded credentials.",
+    );
+  }
+
   const base = new URL(apiBase);
   if (candidate.protocol !== "https:" || candidate.origin !== base.origin) {
     throw new Error(
@@ -357,7 +370,7 @@ export function parseNextLinkPage(
   }
 
   const nextPage = Number.parseInt(pageParam, 10);
-  if (nextPage <= currentPage) {
+  if (!Number.isSafeInteger(nextPage) || nextPage <= currentPage) {
     throw new Error(
       "GitHub API pagination Link header did not advance past the current page.",
     );
@@ -382,7 +395,7 @@ function parseRepoCursorEntry(entry: unknown): RepoCursorState {
   }
 
   const page = entry.page;
-  if (typeof page !== "number" || !Number.isInteger(page) || page < 1) {
+  if (typeof page !== "number" || !Number.isSafeInteger(page) || page < 1) {
     throw new Error(
       "GitHub pagination cursor page must be a positive integer.",
     );
@@ -391,7 +404,7 @@ function parseRepoCursorEntry(entry: unknown): RepoCursorState {
   const rawOffset = entry.offset ?? 0;
   if (
     typeof rawOffset !== "number" ||
-    !Number.isInteger(rawOffset) ||
+    !Number.isSafeInteger(rawOffset) ||
     rawOffset < 0
   ) {
     throw new Error(
@@ -402,29 +415,85 @@ function parseRepoCursorEntry(entry: unknown): RepoCursorState {
   return { page, offset: rawOffset, done: false };
 }
 
+function parseOptionalCursorPerPage(rawPerPage: unknown): number | undefined {
+  if (rawPerPage === undefined) {
+    return undefined;
+  }
+
+  if (
+    typeof rawPerPage !== "number" ||
+    !Number.isSafeInteger(rawPerPage) ||
+    rawPerPage < 1 ||
+    rawPerPage > MAX_LIMIT
+  ) {
+    throw new Error(
+      "GitHub pagination cursor perPage must be an integer between 1 and 100.",
+    );
+  }
+
+  return rawPerPage;
+}
+
+function buildUniformCursorMap(
+  repos: readonly string[],
+  page: number,
+): ParsedCursorMap {
+  const states = new Map<string, RepoCursorState>();
+  for (const repo of repos) {
+    states.set(repo, { page, offset: 0, done: false });
+  }
+  return { perPage: undefined, states };
+}
+
+function parseCursorStringInput(
+  rawCursor: unknown,
+): string | number | undefined {
+  if (rawCursor === undefined || rawCursor === null) {
+    return undefined;
+  }
+
+  if (typeof rawCursor === "number") {
+    if (!Number.isSafeInteger(rawCursor) || rawCursor < 1) {
+      throw new Error("GitHub pagination cursor is invalid.");
+    }
+    return rawCursor;
+  }
+
+  if (typeof rawCursor !== "string") {
+    throw new Error("GitHub pagination cursor is invalid.");
+  }
+
+  const trimmed = rawCursor.trim();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+
+  return trimmed;
+}
+
 export function parseCursorMap(
   rawCursor: unknown,
   repos: readonly string[],
-): Map<string, RepoCursorState> {
-  const states = new Map<string, RepoCursorState>();
-  const cursorText = readOptionalString(rawCursor);
+): ParsedCursorMap {
+  const normalized = parseCursorStringInput(rawCursor);
 
-  if (cursorText === undefined) {
-    for (const repo of repos) {
-      states.set(repo, defaultRepoCursor());
-    }
-    return states;
+  if (normalized === undefined) {
+    return buildUniformCursorMap(repos, 1);
   }
 
-  if (POSITIVE_INT_PATTERN.test(cursorText)) {
-    const page = Number.parseInt(cursorText, 10);
-    for (const repo of repos) {
-      states.set(repo, { page, offset: 0, done: false });
-    }
-    return states;
+  if (typeof normalized === "number") {
+    return buildUniformCursorMap(repos, normalized);
   }
 
-  const parsed = parseJsonSafely(cursorText, "GitHub pagination cursor");
+  if (POSITIVE_INT_PATTERN.test(normalized)) {
+    const page = Number.parseInt(normalized, 10);
+    if (!Number.isSafeInteger(page)) {
+      throw new Error("GitHub pagination cursor is invalid.");
+    }
+    return buildUniformCursorMap(repos, page);
+  }
+
+  const parsed = parseJsonSafely(normalized, "GitHub pagination cursor");
   if (!parsed.ok || !isPlainRecord(parsed.value)) {
     throw new Error("GitHub pagination cursor is invalid.");
   }
@@ -433,6 +502,8 @@ export function parseCursorMap(
     throw new Error("GitHub pagination cursor format is unsupported.");
   }
 
+  const perPage = parseOptionalCursorPerPage(parsed.value.perPage);
+  const states = new Map<string, RepoCursorState>();
   const repoEntries = parsed.value.repos;
   for (const repo of repos) {
     if (!Object.hasOwn(repoEntries, repo)) {
@@ -443,12 +514,13 @@ export function parseCursorMap(
     states.set(repo, parseRepoCursorEntry(repoEntries[repo]));
   }
 
-  return states;
+  return { perPage, states };
 }
 
 export function serializeCursorMap(
   repos: readonly string[],
   states: ReadonlyMap<string, RepoCursorState>,
+  perPage: number,
 ): string | undefined {
   const hasRemaining = repos.some((repo) => {
     const state = states.get(repo);
@@ -456,20 +528,6 @@ export function serializeCursorMap(
   });
   if (!hasRemaining) {
     return undefined;
-  }
-
-  if (repos.length === 1) {
-    const onlyRepo = repos.at(0);
-    if (onlyRepo !== undefined) {
-      const onlyState = states.get(onlyRepo);
-      if (
-        onlyState !== undefined &&
-        !onlyState.done &&
-        onlyState.offset === 0
-      ) {
-        return String(onlyState.page);
-      }
-    }
   }
 
   const entries: [
@@ -488,5 +546,9 @@ export function serializeCursorMap(
     }
   }
 
-  return JSON.stringify({ v: 1, repos: Object.fromEntries(entries) });
+  return JSON.stringify({
+    v: 1,
+    perPage,
+    repos: Object.fromEntries(entries),
+  });
 }

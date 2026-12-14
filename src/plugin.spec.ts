@@ -186,7 +186,11 @@ describe("GitHub plugin package", () => {
         { externalIssueId: "bitsentry-ai/monorepo#2" },
       ],
       hasMore: true,
-      nextCursor: "2",
+      nextCursor: JSON.stringify({
+        v: 1,
+        perPage: 2,
+        repos: { monorepo: { page: 2 } },
+      }),
     });
 
     const page2 = await getAction("list_issues").execute(
@@ -243,7 +247,11 @@ describe("GitHub plugin package", () => {
     ).toBe("100");
     expect(result.data).toMatchObject({
       hasMore: true,
-      nextCursor: "2",
+      nextCursor: JSON.stringify({
+        v: 1,
+        perPage: 100,
+        repos: { monorepo: { page: 2 } },
+      }),
     });
   });
 
@@ -313,7 +321,13 @@ describe("GitHub plugin package", () => {
       hasMore: true,
     });
     const nextCursor = readNextCursor(firstBatch.data);
-    expect(nextCursor).toBeDefined();
+    expect(nextCursor).toBe(
+      JSON.stringify({
+        v: 1,
+        perPage: 5,
+        repos: { monorepo: { page: 3, offset: 2 } },
+      }),
+    );
 
     const secondBatch = await getAction("list_issues").execute(
       buildContext("list_issues", {
@@ -606,6 +620,24 @@ describe("GitHub plugin package", () => {
       status: 201,
       summary: "Created GitHub issue bitsentry-ai/monorepo#99.",
     });
+    expect(JSON.parse(fetchStub.calls.at(0)!.body ?? "{}")).toEqual({
+      title: "Investigate timeout",
+      body: "Observed 504 on EU edge.",
+      labels: ["incident"],
+      assignees: ["octocat"],
+      milestone: 3,
+    });
+
+    await expect(
+      getAction("create_issue").execute(
+        buildContext("create_issue", {
+          owner: "bitsentry-ai",
+          repo: "monorepo",
+          title: "Bad milestone",
+          milestone: "1.5",
+        }),
+      ),
+    ).rejects.toThrow("GitHub issue milestone must be a positive integer.");
   });
 
   it("distinguishes secondary rate limit, primary rate limit, and permission denied on 403", async () => {
@@ -646,7 +678,7 @@ describe("GitHub plugin package", () => {
         }),
       ),
     ).rejects.toThrow(
-      "GitHub API 403 (rate limit exceeded): API rate limit exceeded Resets at 2023-11-14T22:13:20.000Z.",
+      "GitHub API 403 (rate limit exceeded): API rate limit exceeded. Resets at 2023-11-14T22:13:20.000Z.",
     );
 
     await expect(
@@ -663,7 +695,7 @@ describe("GitHub plugin package", () => {
 
   it("rejects malformed JSON on 200 and caps HTML 502 error bodies without leaking tokens", async () => {
     vi.stubEnv("GITHUB_ALLOWED_BASE_URLS", "github.example.com");
-    const hugeHtml = `<html><body><h1>502 Bad Gateway</h1><p>secret=gh-token-secret-value</p><p>${"x".repeat(2000)}</p></body></html>`;
+    const hugeHtml = `<html><body><h1>502 Bad Gateway</h1><p>upstream echoed raw-custom-pat-99887766</p><p>${"x".repeat(2000)}</p></body></html>`;
     const fetchStub = createStubFetch([
       createTextResponse("<html><body>Proxy login</body></html>", 200, {
         "content-type": "text/html",
@@ -703,7 +735,7 @@ describe("GitHub plugin package", () => {
           { owner: "bitsentry-ai", repo: "monorepo" },
           {
             auth: {
-              accessToken: "gh-token-secret-value",
+              accessToken: "raw-custom-pat-99887766",
               apiBase: API_BASE,
             },
           },
@@ -715,7 +747,7 @@ describe("GitHub plugin package", () => {
 
     expect(caughtMessage).toContain("GitHub API 502:");
     expect(caughtMessage).toContain("[REDACTED]");
-    expect(caughtMessage).not.toContain("gh-token-secret-value");
+    expect(caughtMessage).not.toContain("raw-custom-pat-99887766");
     expect(caughtMessage.length).toBeLessThan(320);
   });
 
@@ -912,7 +944,25 @@ describe("GitHub plugin package", () => {
         ),
       ),
     ).rejects.toThrow(
-      'GitHub API base URL "evil.example.com" is not in the allowlist',
+      'GitHub API base URL "evil.example.com/api/v3" is not in the allowlist',
+    );
+
+    vi.stubEnv("GITHUB_ALLOWED_BASE_URLS", "https://github.example.com/api/v3");
+    await expect(
+      getAction("list_issues").execute(
+        buildContext(
+          "list_issues",
+          { owner: "bitsentry-ai", repo: "monorepo" },
+          {
+            auth: {
+              accessToken: "gh-token",
+              apiBase: "https://github.example.com/other",
+            },
+          },
+        ),
+      ),
+    ).rejects.toThrow(
+      'GitHub API base URL "github.example.com/other" is not in the allowlist',
     );
 
     expect(fetchStub.calls).toHaveLength(0);
@@ -1055,5 +1105,387 @@ describe("GitHub plugin package", () => {
       ),
     ).rejects.toThrow("GitHub pagination cursor is invalid.");
     expect(fetchStub.calls).toHaveLength(1);
+  });
+
+  it("preserves cursor alignment when list_issues resumes with a different limit and rejects mismatched search limits", async () => {
+    vi.stubEnv("GITHUB_ALLOWED_BASE_URLS", "github.example.com");
+    const fetchStub = createStubFetch((call) => {
+      const url = new URL(call.url);
+      const page = url.searchParams.get("page");
+      if (url.pathname.endsWith("/search/issues")) {
+        return createJsonResponse(
+          {
+            total_count: 10,
+            items: [createGitHubIssue({ id: 1, number: 1 })],
+          },
+          200,
+          {
+            Link: `<${API_BASE}/search/issues?per_page=2&page=2>; rel="next"`,
+          },
+        );
+      }
+      if (page === "1") {
+        return createJsonResponse(
+          [
+            createGitHubIssue({ id: 1, number: 1 }),
+            createGitHubIssue({ id: 2, number: 2 }),
+          ],
+          200,
+          {
+            Link: `<${API_BASE}/repos/bitsentry-ai/monorepo/issues?per_page=2&page=2>; rel="next"`,
+          },
+        );
+      }
+      if (page === "2") {
+        return createJsonResponse(
+          [
+            createGitHubIssue({ id: 3, number: 3 }),
+            createGitHubIssue({ id: 4, number: 4 }),
+          ],
+          200,
+          {
+            Link: `<${API_BASE}/repos/bitsentry-ai/monorepo/issues?per_page=2&page=3>; rel="next"`,
+          },
+        );
+      }
+      return createJsonResponse([
+        createGitHubIssue({ id: 5, number: 5 }),
+        createGitHubIssue({ id: 6, number: 6 }),
+      ]);
+    });
+    vi.stubGlobal("fetch", fetchStub);
+
+    const first = await getAction("list_issues").execute(
+      buildContext("list_issues", {
+        owner: "bitsentry-ai",
+        repo: "monorepo",
+        limit: 2,
+      }),
+    );
+    const second = await getAction("list_issues").execute(
+      buildContext("list_issues", {
+        owner: "bitsentry-ai",
+        repo: "monorepo",
+        limit: 3,
+        cursor: readNextCursor(first.data),
+      }),
+    );
+
+    expect(second.data).toMatchObject({
+      issues: [
+        { externalIssueId: "bitsentry-ai/monorepo#3" },
+        { externalIssueId: "bitsentry-ai/monorepo#4" },
+        { externalIssueId: "bitsentry-ai/monorepo#5" },
+      ],
+      hasMore: true,
+    });
+    expect(
+      new URL(fetchStub.calls.at(1)!.url).searchParams.get("per_page"),
+    ).toBe("2");
+
+    const third = await getAction("list_issues").execute(
+      buildContext("list_issues", {
+        owner: "bitsentry-ai",
+        repo: "monorepo",
+        limit: 3,
+        cursor: readNextCursor(second.data),
+      }),
+    );
+    expect(third.data).toMatchObject({
+      issues: [{ externalIssueId: "bitsentry-ai/monorepo#6" }],
+      hasMore: false,
+      nextCursor: undefined,
+    });
+
+    const searchPage1 = await getAction("query_issues").execute(
+      buildContext("query_issues", {
+        owner: "bitsentry-ai",
+        repo: "monorepo",
+        limit: 2,
+      }),
+    );
+    await expect(
+      getAction("query_issues").execute(
+        buildContext("query_issues", {
+          owner: "bitsentry-ai",
+          repo: "monorepo",
+          limit: 5,
+          cursor: readNextCursor(searchPage1.data),
+        }),
+      ),
+    ).rejects.toThrow("created for limit 2 and cannot be resumed with limit 5");
+  });
+
+  it("handles numeric cursors, EMU owners, out-of-range reset headers, and 429 long Retry-After", async () => {
+    vi.stubEnv("GITHUB_ALLOWED_BASE_URLS", "github.example.com");
+    const fetchStub = createStubFetch([
+      createJsonResponse([createGitHubIssue({ number: 10 })]),
+      createJsonResponse({ message: "API rate limit exceeded" }, 403, {
+        "X-RateLimit-Remaining": "0",
+        "X-RateLimit-Reset": "999999999999999",
+      }),
+      createJsonResponse({ message: "Too many requests" }, 429, {
+        "Retry-After": "60",
+        "X-RateLimit-Reset": "1700000000",
+      }),
+    ]);
+    vi.stubGlobal("fetch", fetchStub);
+
+    const emuResult = await getAction("list_issues").execute(
+      buildContext("list_issues", {
+        owner: "jdoe_acme",
+        repo: "monorepo",
+        cursor: 2,
+      }),
+    );
+    expect(emuResult.ok).toBe(true);
+    expect(new URL(fetchStub.calls.at(0)!.url).searchParams.get("page")).toBe(
+      "2",
+    );
+
+    await expect(
+      getAction("list_issues").execute(
+        buildContext("list_issues", {
+          owner: "bitsentry-ai",
+          repo: "monorepo",
+          cursor: 0,
+        }),
+      ),
+    ).rejects.toThrow("GitHub pagination cursor is invalid.");
+
+    await expect(
+      getAction("list_issues").execute(
+        buildContext("list_issues", {
+          owner: "bitsentry-ai",
+          repo: "monorepo",
+          cursor: { bad: true },
+        }),
+      ),
+    ).rejects.toThrow("GitHub pagination cursor is invalid.");
+
+    await expect(
+      getAction("list_issues").execute(
+        buildContext("list_issues", {
+          owner: "bitsentry-ai",
+          repo: "monorepo",
+        }),
+      ),
+    ).rejects.toThrow(
+      "GitHub API 403 (rate limit exceeded): API rate limit exceeded",
+    );
+
+    await expect(
+      getAction("list_issues").execute(
+        buildContext("list_issues", {
+          owner: "bitsentry-ai",
+          repo: "monorepo",
+        }),
+      ),
+    ).rejects.toThrow(
+      "GitHub API 429 (rate limit exceeded): Too many requests (Retry-After: 60). Resets at 2023-11-14T22:13:20.000Z.",
+    );
+    expect(fetchStub.calls).toHaveLength(3);
+  });
+
+  it("warns about possible creation on ambiguous create_issue failures but not on 422 rejections", async () => {
+    vi.stubEnv("GITHUB_ALLOWED_BASE_URLS", "github.example.com");
+    const fetchStub = createStubFetch([
+      createTextResponse("<html>proxy error</html>", 200),
+      createJsonResponse({ message: "Validation Failed" }, 422),
+    ]);
+    vi.stubGlobal("fetch", fetchStub);
+
+    await expect(
+      getAction("create_issue").execute(
+        buildContext("create_issue", {
+          owner: "bitsentry-ai",
+          repo: "monorepo",
+          title: "May be created",
+        }),
+      ),
+    ).rejects.toThrow(
+      "The issue may have been created on GitHub; check the repository before retrying.",
+    );
+
+    let validationMessage = "";
+    try {
+      await getAction("create_issue").execute(
+        buildContext("create_issue", {
+          owner: "bitsentry-ai",
+          repo: "monorepo",
+          title: "Rejected cleanly",
+        }),
+      );
+    } catch (error) {
+      validationMessage =
+        error instanceof Error ? error.message : String(error);
+    }
+    expect(validationMessage).toContain("GitHub API 422: Validation Failed");
+    expect(validationMessage).not.toContain("may have been created");
+  });
+
+  it("enforces Link header guardrails, page caps, body limit, and search total_count cap", async () => {
+    vi.stubEnv("GITHUB_ALLOWED_BASE_URLS", "github.example.com");
+    const fetchStub = createStubFetch([
+      createJsonResponse([{ id: 1, login: "org-1" }], 200, {
+        Link: '<https://user:pass@github.example.com/api/v3/user/orgs?page=2>; rel="next"',
+      }),
+      createJsonResponse([{ id: 1, login: "org-1" }], 200, {
+        Link: '<https://github.example.com/other/user/orgs?page=2>; rel="next"',
+      }),
+      createJsonResponse([{ id: 1, login: "org-1" }], 200, {
+        Link: `<${API_BASE}/user/orgs?per_page=100&page=1>; rel="next"`,
+      }),
+      createJsonResponse([createGitHubIssue()], 200, {
+        Link: `<${API_BASE}/repos/bitsentry-ai/monorepo/issues?per_page=1&page=1>; rel="next"`,
+      }),
+      createJsonResponse([createGitHubIssue()], 200, {
+        Link: `<${API_BASE}/repos/bitsentry-ai/monorepo/issues?per_page=1>; rel="next"`,
+      }),
+      createJsonResponse(
+        {
+          total_count: 1500,
+          items: [
+            createGitHubIssue({
+              number: 1000,
+              repository_url: `${API_BASE}/repos/other-org/other-repo`,
+            }),
+          ],
+        },
+        200,
+      ),
+      createTextResponse("too large", 200, {
+        "content-length": String(11 * 1024 * 1024),
+      }),
+    ]);
+    vi.stubGlobal("fetch", fetchStub);
+
+    await expect(
+      getAction("list_organizations").execute(
+        buildContext("list_organizations", {}),
+      ),
+    ).rejects.toThrow("embedded credentials");
+
+    await expect(
+      getAction("list_organizations").execute(
+        buildContext("list_organizations", {}),
+      ),
+    ).rejects.toThrow("outside the configured API base path");
+
+    await expect(
+      getAction("list_organizations").execute(
+        buildContext("list_organizations", {}),
+      ),
+    ).rejects.toThrow("repeated a previously visited URL");
+
+    await expect(
+      getAction("list_issues").execute(
+        buildContext("list_issues", {
+          owner: "bitsentry-ai",
+          repo: "monorepo",
+          limit: 1,
+        }),
+      ),
+    ).rejects.toThrow("did not advance past the current page");
+
+    await expect(
+      getAction("list_issues").execute(
+        buildContext("list_issues", {
+          owner: "bitsentry-ai",
+          repo: "monorepo",
+          limit: 1,
+        }),
+      ),
+    ).rejects.toThrow("missing a valid next page number");
+
+    const cappedSearch = await getAction("query_issues").execute(
+      buildContext("query_issues", {
+        owner: "bitsentry-ai",
+        repo: "monorepo",
+        limit: 100,
+        cursor: "10",
+      }),
+    );
+    expect(cappedSearch.data).toMatchObject({
+      issues: [{ externalIssueId: "other-org/other-repo#1000" }],
+      hasMore: false,
+      nextCursor: undefined,
+    });
+
+    await expect(
+      getAction("list_issues").execute(
+        buildContext("list_issues", {
+          owner: "bitsentry-ai",
+          repo: "monorepo",
+        }),
+      ),
+    ).rejects.toThrow("exceeded maximum allowed size");
+  });
+
+  it("caps all-PR list_issues calls at 20 pages, names failing repos in multi-repo calls, and does not fallback mid-pagination on 404", async () => {
+    vi.stubEnv("GITHUB_ALLOWED_BASE_URLS", "github.example.com");
+    const prLoopStub = createStubFetch((call) => {
+      const page = Number(new URL(call.url).searchParams.get("page") ?? "1");
+      return createJsonResponse([createPullRequestItem(page)], 200, {
+        Link: `<${API_BASE}/repos/bitsentry-ai/monorepo/issues?per_page=1&page=${String(page + 1)}>; rel="next"`,
+      });
+    });
+    vi.stubGlobal("fetch", prLoopStub);
+
+    const capped = await getAction("list_issues").execute(
+      buildContext("list_issues", {
+        owner: "bitsentry-ai",
+        repo: "monorepo",
+        limit: 1,
+      }),
+    );
+    expect(prLoopStub.calls).toHaveLength(20);
+    expect(capped.data).toMatchObject({
+      issues: [],
+      hasMore: true,
+      nextCursor: JSON.stringify({
+        v: 1,
+        perPage: 1,
+        repos: { monorepo: { page: 21 } },
+      }),
+    });
+
+    const multiErrorStub = createStubFetch([
+      createJsonResponse([createGitHubIssue({ number: 1 })]),
+      createJsonResponse({ message: "Not Found" }, 404),
+      createJsonResponse(
+        [
+          {
+            name: "repo-1",
+            full_name: "bitsentry-ai/repo-1",
+            owner: { login: "bitsentry-ai" },
+          },
+        ],
+        200,
+        {
+          Link: `<${API_BASE}/orgs/bitsentry-ai/repos?type=all&per_page=100&page=2>; rel="next"`,
+        },
+      ),
+      createJsonResponse({ message: "Not Found" }, 404),
+    ]);
+    vi.stubGlobal("fetch", multiErrorStub);
+
+    await expect(
+      getAction("list_issues").execute(
+        buildContext("list_issues", {
+          owner: "bitsentry-ai",
+          projectIds: ["repo-a", "repo-b"],
+        }),
+      ),
+    ).rejects.toThrow(
+      "Failed for bitsentry-ai/repo-b: GitHub API 404: Not Found",
+    );
+
+    await expect(
+      getAction("list_projects").execute(
+        buildContext("list_projects", { orgSlug: "bitsentry-ai" }),
+      ),
+    ).rejects.toThrow("GitHub API 404: Not Found");
+    expect(multiErrorStub.calls).toHaveLength(4);
   });
 });

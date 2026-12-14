@@ -15,7 +15,7 @@
 CI (`ci.yml`, `knip.yml`):
 
 ```sh
-pnpm install --frozen-lockfile && pnpm run format && pnpm run lint && pnpm test && pnpm run build && pnpm pack --dry-run && pnpm knip
+pnpm install --frozen-lockfile && pnpm run format && pnpm run lint && pnpm run typecheck && pnpm test && pnpm run build && pnpm pack --dry-run && pnpm knip
 ```
 
 ## Commits and PRs
