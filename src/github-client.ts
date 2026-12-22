@@ -320,7 +320,9 @@ function formatHttpError(
       maxChars: MAX_ERROR_BODY_CHARS,
       fields: ["message"],
     }) ?? "Unknown GitHub API error";
-  const retry = headers?.get("retry-after")?.trim() ?? "";
+  const retry = http.redactText(headers?.get("retry-after")?.trim() ?? "", {
+    secrets,
+  });
   const retryPart = retry.length > 0 ? ` (Retry-After: ${retry})` : "";
   if (status === 429) {
     return `GitHub API 429 (rate limit exceeded): ${detail}${retryPart}${formatResetSuffix(detail, headers)}`;
@@ -369,10 +371,7 @@ async function requestGitHubUrl(
     label: "GitHub API response",
   });
   if (result.ok) return result;
-  if (result.status >= 200 && result.status < 300) {
-    throw new http.PluginHttpError(result.status, result.error);
-  }
-  if (result.status > 0) {
+  if (result.status >= 400) {
     throw new http.PluginHttpError(
       result.status,
       formatHttpError(result.status, result.bodyText, result.headers, secrets),

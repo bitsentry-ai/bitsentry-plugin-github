@@ -756,7 +756,9 @@ describe("GitHub plugin package", () => {
     vi.stubGlobal(
       "fetch",
       createStubFetch([
-        createJsonResponse({ message: "Bad token wrapped-pat-998877" }, 401),
+        createJsonResponse({ message: "Bad token wrapped-pat-998877" }, 403, {
+          "Retry-After": "wrapped-pat-998877",
+        }),
       ]),
     );
     const listIssues = (accessToken: string) =>
@@ -769,7 +771,7 @@ describe("GitHub plugin package", () => {
       );
 
     await expect(listIssues("wrapped-pat-998877")).rejects.toThrow(
-      "GitHub API 401: Bad token [REDACTED]",
+      /^(?!.*998877)GitHub API 403/s,
     );
     await expect(listIssues("wrapped-pat\n998877")).rejects.toThrow(
       /^(?!.*998877).*\[REDACTED\]/s,
