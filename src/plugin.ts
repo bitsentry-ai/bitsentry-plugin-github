@@ -45,9 +45,11 @@ function resolveGitHubSetup(
 
 const dataSourceAuthBuilders = createDataSourceAuthBuilders((tokenRef, cfg) => {
   const config = p.readRecord(cfg);
-  const auth: Record<string, unknown> = { ...config };
-  const token = p.readOptionalString(tokenRef);
-  if (token !== undefined) auth.accessToken = token;
+  const auth: Record<string, unknown> = {
+    baseUrl: gh.GITHUB_API_BASE,
+    ...config,
+    accessToken: p.readOptionalString(tokenRef) ?? "",
+  };
   if (Array.isArray(config.projectIds)) auth.repos = config.projectIds;
   return auth;
 });
@@ -87,9 +89,7 @@ const plugin: DesktopCodePlugin = {
   auth: {
     fields: [
       pluginField("accessToken", "GitHub token", { secret: true }),
-      pluginField("apiBase", "GitHub API base URL", {
-        defaultValue: gh.GITHUB_API_BASE,
-      }),
+      pluginField("apiBase", "GitHub API base URL"),
     ],
   },
   actions: [

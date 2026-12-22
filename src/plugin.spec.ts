@@ -995,6 +995,67 @@ describe("GitHub plugin package", () => {
     expect(fetchStub.calls).toHaveLength(0);
   });
 
+  it("sends the token of a source only to the server that was entered", async () => {
+    const fetchStub = createStubFetch([createJsonResponse([])]);
+    vi.stubGlobal("fetch", fetchStub);
+    const host = createTestHostContext();
+    const persistedSetup = await plugin.dataSource!.resolveSetup!({
+      pluginId: plugin.id,
+      setupValues: {
+        accessToken: "gh-token",
+        owner: "bitsentry-ai",
+        repos: ["monorepo"],
+        apiBase: API_BASE,
+      },
+      host,
+    });
+    const sourceAuth = await plugin.dataSource!.buildProbeAuth!({
+      pluginId: plugin.id,
+      persistedSetup,
+      host,
+    });
+    const auth = { apiBase: "https://api.github.com", ...sourceAuth };
+    const sync = () =>
+      getAction("list_issues").execute(
+        buildContext("list_issues", {}, { auth }),
+      );
+
+    await expect(sync()).rejects.toThrow("is not in the allowlist");
+    expect(fetchStub.calls).toHaveLength(0);
+
+    vi.stubEnv("GITHUB_ALLOWED_BASE_URLS", "github.example.com");
+    await sync();
+    expect(fetchStub.calls.map(({ url }) => new URL(url).host)).toEqual([
+      "github.example.com",
+    ]);
+  });
+
+  it("keeps a source apart from the saved plugin login", async () => {
+    vi.stubEnv("GITHUB_ALLOWED_BASE_URLS", "github.example.com");
+    const fetchStub = createStubFetch([createJsonResponse([])]);
+    vi.stubGlobal("fetch", fetchStub);
+    const sourceAuth = await plugin.dataSource!.buildProbeAuth!({
+      pluginId: plugin.id,
+      persistedSetup: {
+        configuration: { orgSlug: "bitsentry-ai", projectIds: ["monorepo"] },
+      },
+      host: createTestHostContext(),
+    });
+    const auth = {
+      accessToken: "login-token",
+      apiBase: API_BASE,
+      ...sourceAuth,
+    };
+
+    await getAction("list_issues").execute(
+      buildContext("list_issues", {}, { auth }),
+    );
+
+    const [call] = fetchStub.calls;
+    expect(new URL(call.url).host).toBe("api.github.com");
+    expect(call.headers.get("authorization")).toBeNull();
+  });
+
   it("keeps setup and auth mapping inside plugin code", async () => {
     const host = createTestHostContext();
     const persisted = await plugin.dataSource?.resolveSetup?.({
