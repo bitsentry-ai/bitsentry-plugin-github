@@ -746,9 +746,36 @@ describe("GitHub plugin package", () => {
     }
 
     expect(caughtMessage).toContain("GitHub API 502:");
-    expect(caughtMessage).toContain("[REDACTED]");
+    expect(caughtMessage).not.toContain("Bad Gateway");
     expect(caughtMessage).not.toContain("raw-custom-pat-99887766");
     expect(caughtMessage.length).toBeLessThan(320);
+  });
+
+  it("never shows a token that GitHub repeats or that has a line break in it", async () => {
+    vi.stubEnv("GITHUB_ALLOWED_BASE_URLS", "github.example.com");
+    vi.stubGlobal(
+      "fetch",
+      createStubFetch([
+        createJsonResponse({ message: "Bad token wrapped-pat-998877" }, 403, {
+          "Retry-After": "wrapped-pat-998877",
+        }),
+      ]),
+    );
+    const listIssues = (accessToken: string) =>
+      getAction("list_issues").execute(
+        buildContext(
+          "list_issues",
+          { owner: "bitsentry-ai", repo: "monorepo" },
+          { auth: { accessToken, apiBase: API_BASE } },
+        ),
+      );
+
+    await expect(listIssues("wrapped-pat-998877")).rejects.toThrow(
+      /^(?!.*998877)GitHub API 403/s,
+    );
+    await expect(listIssues("wrapped-pat\n998877")).rejects.toThrow(
+      /^(?!.*998877).*\[REDACTED\]/s,
+    );
   });
 
   it("rejects unexpected response shapes instead of silently returning empty lists", async () => {
