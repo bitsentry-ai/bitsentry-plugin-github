@@ -310,15 +310,16 @@ function formatResetSuffix(detail: string, headers?: Headers): string {
 
 function formatHttpError(
   status: number,
-  body: string,
+  body: string | undefined,
   headers: Headers | undefined,
   secrets: readonly string[],
 ): string {
-  const opts = { secrets, maxChars: MAX_ERROR_BODY_CHARS };
   const detail =
-    http.extractJsonErrorField(body, { ...opts, fields: ["message"] }) ??
-    (http.redactText(body, { ...opts, collapseWhitespace: true }) ||
-      "Unknown GitHub API error");
+    http.extractJsonErrorField(body, {
+      secrets,
+      maxChars: MAX_ERROR_BODY_CHARS,
+      fields: ["message"],
+    }) ?? "Unknown GitHub API error";
   const retry = headers?.get("retry-after")?.trim() ?? "";
   const retryPart = retry.length > 0 ? ` (Retry-After: ${retry})` : "";
   if (status === 429) {
@@ -350,13 +351,13 @@ async function requestGitHubUrl(
 ) {
   const accessToken = p.readOptionalString(auth.accessToken);
   const secrets = http.collectSecrets(auth.accessToken);
-  const headers = new Headers({
+  const headers: Record<string, string> = {
     Accept: "application/vnd.github+json",
     "User-Agent": "bitsentry-superterminal-plugin",
     "X-GitHub-Api-Version": "2022-11-28",
-  });
+  };
   if (accessToken !== undefined) {
-    headers.set("Authorization", `Bearer ${accessToken}`);
+    headers.Authorization = `Bearer ${accessToken}`;
   }
   const result = await http.fetchJson(url, {
     method: postBody === undefined ? "GET" : "POST",
@@ -372,13 +373,12 @@ async function requestGitHubUrl(
     throw new http.PluginHttpError(result.status, result.error);
   }
   if (result.status > 0) {
-    const body = result.bodyText ?? "";
     throw new http.PluginHttpError(
       result.status,
-      formatHttpError(result.status, body, result.headers, secrets),
+      formatHttpError(result.status, result.bodyText, result.headers, secrets),
     );
   }
-  throw new Error(result.error);
+  throw new Error(http.redactText(result.error, { secrets }));
 }
 
 async function fetchPaginatedArray(

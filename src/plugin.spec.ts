@@ -693,7 +693,7 @@ describe("GitHub plugin package", () => {
     );
   });
 
-  it("rejects malformed JSON on 200 and caps HTML 502 error bodies without leaking tokens", async () => {
+  it("rejects malformed JSON on 200 and never repeats an HTML 502 error body", async () => {
     vi.stubEnv("GITHUB_ALLOWED_BASE_URLS", "github.example.com");
     const hugeHtml = `<html><body><h1>502 Bad Gateway</h1><p>upstream echoed raw-custom-pat-99887766</p><p>${"x".repeat(2000)}</p></body></html>`;
     const fetchStub = createStubFetch([
@@ -745,10 +745,32 @@ describe("GitHub plugin package", () => {
       caughtMessage = error instanceof Error ? error.message : String(error);
     }
 
-    expect(caughtMessage).toContain("GitHub API 502:");
-    expect(caughtMessage).toContain("[REDACTED]");
-    expect(caughtMessage).not.toContain("raw-custom-pat-99887766");
-    expect(caughtMessage.length).toBeLessThan(320);
+    expect(caughtMessage).toBe("GitHub API 502: Unknown GitHub API error");
+  });
+
+  it("never shows a token that GitHub repeats or that has a line break in it", async () => {
+    vi.stubEnv("GITHUB_ALLOWED_BASE_URLS", "github.example.com");
+    vi.stubGlobal(
+      "fetch",
+      createStubFetch([
+        createJsonResponse({ message: "Bad token wrapped-pat-998877" }, 401),
+      ]),
+    );
+    const listIssues = (accessToken: string) =>
+      getAction("list_issues").execute(
+        buildContext(
+          "list_issues",
+          { owner: "bitsentry-ai", repo: "monorepo" },
+          { auth: { accessToken, apiBase: API_BASE } },
+        ),
+      );
+
+    await expect(listIssues("wrapped-pat-998877")).rejects.toThrow(
+      "GitHub API 401: Bad token [REDACTED]",
+    );
+    await expect(listIssues("wrapped-pat\n998877")).rejects.toThrow(
+      /^(?!.*998877).*\[REDACTED\]/s,
+    );
   });
 
   it("rejects unexpected response shapes instead of silently returning empty lists", async () => {
