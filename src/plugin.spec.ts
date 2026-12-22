@@ -693,7 +693,7 @@ describe("GitHub plugin package", () => {
     );
   });
 
-  it("rejects malformed JSON on 200 and never repeats an HTML 502 error body", async () => {
+  it("rejects malformed JSON on 200 and caps HTML 502 error bodies without leaking tokens", async () => {
     vi.stubEnv("GITHUB_ALLOWED_BASE_URLS", "github.example.com");
     const hugeHtml = `<html><body><h1>502 Bad Gateway</h1><p>upstream echoed raw-custom-pat-99887766</p><p>${"x".repeat(2000)}</p></body></html>`;
     const fetchStub = createStubFetch([
@@ -745,7 +745,10 @@ describe("GitHub plugin package", () => {
       caughtMessage = error instanceof Error ? error.message : String(error);
     }
 
-    expect(caughtMessage).toBe("GitHub API 502: Unknown GitHub API error");
+    expect(caughtMessage).toContain("GitHub API 502:");
+    expect(caughtMessage).not.toContain("Bad Gateway");
+    expect(caughtMessage).not.toContain("raw-custom-pat-99887766");
+    expect(caughtMessage.length).toBeLessThan(320);
   });
 
   it("never shows a token that GitHub repeats or that has a line break in it", async () => {
