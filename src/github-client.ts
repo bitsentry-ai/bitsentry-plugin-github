@@ -320,9 +320,8 @@ function formatHttpError(
       maxChars: MAX_ERROR_BODY_CHARS,
       fields: ["message"],
     }) ?? "Unknown GitHub API error";
-  const retry = http.redactText(headers?.get("retry-after")?.trim() ?? "", {
-    secrets,
-  });
+  const retry =
+    /^\d+$/.exec(headers?.get("retry-after")?.trim() ?? "")?.[0] ?? "";
   const retryPart = retry.length > 0 ? ` (Retry-After: ${retry})` : "";
   if (status === 429) {
     return `GitHub API 429 (rate limit exceeded): ${detail}${retryPart}${formatResetSuffix(detail, headers)}`;
