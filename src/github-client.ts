@@ -126,7 +126,7 @@ function resolveRepos(input: Rec, auth: Rec): string[] {
 
 function resolveAuthApiBase(auth: Rec): string {
   const raw =
-    p.readOptionalString(auth.apiBase) ?? p.readOptionalString(auth.baseUrl);
+    p.readOptionalString(auth.baseUrl) ?? p.readOptionalString(auth.apiBase);
   return remapError(
     () =>
       http.resolveAllowedBaseUrl(raw, {
