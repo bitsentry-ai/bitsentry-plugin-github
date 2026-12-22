@@ -1014,11 +1014,7 @@ describe("GitHub plugin package", () => {
       persistedSetup,
       host,
     });
-    const apiBase = plugin.auth.fields.find(
-      ({ key }) => key === "apiBase",
-    )?.defaultValue;
-    expect(apiBase).toBe("https://api.github.com");
-    const auth = { apiBase, ...sourceAuth };
+    const auth = { apiBase: "https://api.github.com", ...sourceAuth };
     const sync = () =>
       getAction("list_issues").execute(
         buildContext("list_issues", {}, { auth }),
@@ -1032,6 +1028,32 @@ describe("GitHub plugin package", () => {
     expect(fetchStub.calls.map(({ url }) => new URL(url).host)).toEqual([
       "github.example.com",
     ]);
+  });
+
+  it("keeps a source apart from the saved plugin login", async () => {
+    vi.stubEnv("GITHUB_ALLOWED_BASE_URLS", "github.example.com");
+    const fetchStub = createStubFetch([createJsonResponse([])]);
+    vi.stubGlobal("fetch", fetchStub);
+    const sourceAuth = await plugin.dataSource!.buildProbeAuth!({
+      pluginId: plugin.id,
+      persistedSetup: {
+        configuration: { orgSlug: "bitsentry-ai", projectIds: ["monorepo"] },
+      },
+      host: createTestHostContext(),
+    });
+    const auth = {
+      accessToken: "login-token",
+      apiBase: API_BASE,
+      ...sourceAuth,
+    };
+
+    await getAction("list_issues").execute(
+      buildContext("list_issues", {}, { auth }),
+    );
+
+    const [call] = fetchStub.calls;
+    expect(new URL(call.url).host).toBe("api.github.com");
+    expect(call.headers.get("authorization")).toBeNull();
   });
 
   it("keeps setup and auth mapping inside plugin code", async () => {
